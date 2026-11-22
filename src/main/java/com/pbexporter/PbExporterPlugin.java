@@ -8,6 +8,7 @@ import java.awt.HeadlessException;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -15,7 +16,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -27,12 +32,16 @@ import net.runelite.api.GameState;
 import net.runelite.api.Player;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.WidgetLoaded;
+import net.runelite.api.gameval.InterfaceID;
+import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.util.Text;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.HttpUrl;
@@ -50,314 +59,76 @@ import okhttp3.Response;
 )
 public class PbExporterPlugin extends Plugin
 {
-	private static final MediaType JSON =
-		MediaType.get("application/json; charset=utf-8");
-
-	private static final long UPLOAD_COOLDOWN_MS =
-		TimeUnit.HOURS.toMillis(3);
-
+	private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+	private static final long UPLOAD_COOLDOWN_MS = TimeUnit.HOURS.toMillis(3);
 	private static final String LAST_UPLOAD_PREFIX = "lastUpload.";
+	private static final Pattern ADVENTURE_LOG_TITLE_PATTERN = Pattern.compile("The Exploits of (.+)");
+
+	private static final boolean ADV_LOG_DIAGNOSTICS = false;
+
+	// how many game ticks the Alliance Log is read after it was opened (the table is filled in by scripts)
+	private static final int TFA_POLL_TICKS = 12;
 
 	private static final Pattern SCALE_PATTERN = Pattern.compile(
 		"^(?<boss>.+?)\\s+(?<scale>solo|\\d+(?:\\+|-\\d+)? players?)$",
 		Pattern.CASE_INSENSITIVE
 	);
 
-	private static final Map<String, List<String>> EXPORT_LIST =
-		new LinkedHashMap<>();
+	private static final Map<String, List<String>> EXPORT_LIST = new LinkedHashMap<>();
 
 	static
 	{
-		// =========================
-		// Fight Caves / Inferno
-		// =========================
+		bosses("tztok-jad", "tzkal-zuk");
+		for (String n : new String[]{"first", "second", "third", "fourth", "fifth", "sixth"})
+		{
+			bosses("tzhaar-ket-rak's " + n + " challenge");
+		}
+		bosses("sol heredit", "phosani's nightmare", "gauntlet", "corrupted gauntlet", "yama",
+				"amoxliatl", "mad angel", "royal titans", "vorkath", "zulrah", "phantom muspah", "maggot king",
+				"duke sucellus", "leviathan", "vardorvis", "whisperer",
+				"duke sucellus (awakened)", "leviathan (awakened)", "vardorvis (awakened)", "whisperer (awakened)",
+				"demonic brutus",
+				"shellbane gryphon", "grotesque guardians", "araxxor", "alchemical hydra",
+				"hespori", "mimic", "galvek", "fragment of seren");
 
-		EXPORT_LIST.put(
-			"tztok-jad",
-			Collections.emptyList()
-		);
+		raid("theatre of blood", "hard mode", "solo", "2 players", "3 players", "4 players", "5 players");
+		raid("chambers of xeric", "challenge mode", "solo", "3 players", "5 players");
+		raid("tombs of amascut", "expert mode", "solo", "2 players", "3 players", "4 players", "8 players");
+		put("nightmare", "solo", "5 players");
+		put("the fractured archive", scales(true, 2, 8));
+	}
 
-		EXPORT_LIST.put(
-			"tzkal-zuk",
-			Collections.emptyList()
-		);
+	private static void bosses(String... names)
+	{
+		for (String name : names)
+		{
+			EXPORT_LIST.put(name, Collections.emptyList());
+		}
+	}
 
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's first challenge",
-			Collections.emptyList()
-		);
+	private static void put(String boss, String... scales)
+	{
+		EXPORT_LIST.put(boss, Arrays.asList(scales));
+	}
 
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's second challenge",
-			Collections.emptyList()
-		);
+	private static void raid(String boss, String hardSuffix, String... scales)
+	{
+		put(boss, scales);
+		put(boss + " " + hardSuffix, scales);
+	}
 
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's third challenge",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's fourth challenge",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's fifth challenge",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"tzhaar-ket-rak's sixth challenge",
-			Collections.emptyList()
-		);
-
-
-		// =========================
-		// Other bosses
-		// =========================
-
-		EXPORT_LIST.put(
-			"sol heredit",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"phosani's nightmare",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"gauntlet",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"corrupted gauntlet",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"yama",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"amoxliatl",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"mad angel",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"royal titans",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"vorkath",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"zulrah",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"phantom muspah",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"maggot king",
-			Collections.emptyList()
-		);
-
-
-		// =========================
-		// DT2 / Demonic Brutus
-		// =========================
-
-		EXPORT_LIST.put(
-			"duke sucellus",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"duke sucellus (awakened)",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"leviathan",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"leviathan (awakened)",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"vardorvis",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"vardorvis (awakened)",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"whisperer",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"whisperer (awakened)",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"demonic brutus",
-			Collections.emptyList()
-		);
-
-
-		// =========================
-		// Slayer / misc
-		// =========================
-
-		EXPORT_LIST.put(
-			"shellbane gryphon",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"grotesque guardians",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"araxxor",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"alchemical hydra",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"hespori",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"mimic",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"galvek",
-			Collections.emptyList()
-		);
-
-		EXPORT_LIST.put(
-			"fragment of seren",
-			Collections.emptyList()
-		);
-
-
-		// =========================
-		// Theatre of Blood
-		// =========================
-
-		EXPORT_LIST.put(
-			"theatre of blood",
-			Arrays.asList(
-				"2 players",
-				"3 players",
-				"4 players",
-				"5 players"
-			)
-		);
-
-		EXPORT_LIST.put(
-			"theatre of blood hard mode",
-			Arrays.asList(
-				"3 players",
-				"4 players",
-				"5 players"
-			)
-		);
-
-
-		// =========================
-		// Chambers of Xeric
-		// =========================
-
-		EXPORT_LIST.put(
-			"chambers of xeric",
-			Arrays.asList(
-				"solo",
-				"3 players",
-				"5 players"
-			)
-		);
-
-		EXPORT_LIST.put(
-			"chambers of xeric challenge mode",
-			Arrays.asList(
-				"solo",
-				"3 players",
-				"5 players"
-			)
-		);
-
-
-		// =========================
-		// Tombs of Amascut
-		// =========================
-
-		EXPORT_LIST.put(
-			"tombs of amascut",
-			Arrays.asList(
-				"solo",
-				"2 players",
-				"3 players",
-				"4 players",
-				"8 players"
-			)
-		);
-
-		EXPORT_LIST.put(
-			"tombs of amascut expert mode",
-			Arrays.asList(
-				"solo",
-				"2 players",
-				"3 players",
-				"4 players",
-				"8 players"
-			)
-		);
-
-
-		// =========================
-		// Nightmare
-		// =========================
-
-		EXPORT_LIST.put(
-			"nightmare",
-			Arrays.asList(
-				"solo",
-				"5 players"
-			)
-		);
+	private static String[] scales(boolean solo, int from, int to)
+	{
+		List<String> result = new ArrayList<>();
+		if (solo)
+		{
+			result.add("solo");
+		}
+		for (int i = from; i <= to; i++)
+		{
+			result.add(i + " players");
+		}
+		return result.toArray(new String[0]);
 	}
 
 	@Inject
@@ -401,7 +172,15 @@ public class PbExporterPlugin extends Plugin
 			.callTimeout(30, TimeUnit.SECONDS)
 			.build();
 
-		Session session = new Session(exportGson, uploadClient);
+		PbStore pbStore = new PbStore(PbStore.defaultPath(), exportGson);
+		ExecutorService ioExecutor = Executors.newSingleThreadExecutor(r ->
+		{
+			Thread thread = new Thread(r, "pb-exporter-io");
+			thread.setDaemon(true);
+			return thread;
+		});
+
+		Session session = new Session(exportGson, uploadClient, pbStore, ioExecutor);
 		activeSession = session;
 
 		clientThread.invokeLater(() ->
@@ -427,6 +206,8 @@ public class PbExporterPlugin extends Plugin
 			{
 				call.cancel();
 			}
+
+			session.ioExecutor.shutdown();
 		}
 
 		log.info("PB Exporter stopped");
@@ -474,6 +255,11 @@ public class PbExporterPlugin extends Plugin
 		}
 
 		GameState newState = event.getGameState();
+		if (newState == GameState.LOADING || newState == GameState.HOPPING)
+		{
+			session.pohOwner = null;
+		}
+
 		if (newState == GameState.LOGGED_IN)
 		{
 			session.wasLoggedIn = true;
@@ -522,6 +308,282 @@ public class PbExporterPlugin extends Plugin
 			session.wasLoggedIn = true;
 			session.worldHopInProgress = false;
 			cachePlayer(session);
+			processAdventureLog(session);
+			processAllianceLog(session);
+		}
+	}
+
+	private void processAllianceLog(Session session)
+	{
+		assert client.isClientThread();
+
+		if (session.tfaTicks <= 0)
+		{
+			return;
+		}
+		session.tfaTicks--;
+
+		String nickname = session.currentNickname;
+		if (nickname == null)
+		{
+			return;
+		}
+
+		List<String> texts = TfaBoard.readTexts(client);
+		if (texts == null)
+		{
+			return;
+		}
+
+		List<PbRecord> records = AdventureLogParser.parseAllianceLog(texts);
+		if (records == null)
+		{
+			return;
+		}
+
+		String fingerprint = nickname + "|" + records;
+		if (!fingerprint.equals(session.tfaSeen))
+		{
+			session.tfaSeen = fingerprint;
+			return;
+		}
+		session.tfaTicks = 0;
+
+		if (records.isEmpty())
+		{
+			logAdv("Alliance Log: no personal completion times on the board");
+			return;
+		}
+
+		PbStore store = session.pbStore;
+		logAdv("Alliance Log: saving " + records.size() + " records: " + records);
+
+		try
+		{
+			session.ioExecutor.execute(() ->
+			{
+				try
+				{
+					store.replaceBosses(
+						nickname,
+						Collections.singleton(AdventureLogParser.TFA_BOSS),
+						records
+					);
+					log.info(
+						"PB Exporter: saved {} Fractured Archive times of {} to pbs.json",
+						records.size(),
+						nickname
+					);
+				}
+				catch (IOException | RuntimeException e)
+				{
+					log.warn("PB Exporter: could not write pbs.json", e);
+				}
+			});
+		}
+		catch (RejectedExecutionException e)
+		{
+			log.debug("PB Exporter: plugin is shutting down, Alliance Log was not saved");
+		}
+	}
+
+	@Subscribe
+	public void onWidgetLoaded(WidgetLoaded event)
+	{
+		Session session = getClientSession();
+		if (session == null)
+		{
+			return;
+		}
+
+		switch (event.getGroupId())
+		{
+			case InterfaceID.MENU:
+			case InterfaceID.MENU_NEW:
+				session.advLogLoaded = true;
+				break;
+			case InterfaceID.JOURNALSCROLL:
+				session.scrollLoaded = true;
+				break;
+			case TfaBoard.GROUP:
+				session.tfaTicks = TFA_POLL_TICKS;
+				session.tfaSeen = null;
+				break;
+			default:
+				break;
+		}
+	}
+
+	private void processAdventureLog(Session session)
+	{
+		assert client.isClientThread();
+
+		if (session.advLogLoaded)
+		{
+			session.advLogLoaded = false;
+
+			String owner = readAdventureLogOwner();
+			if (owner != null)
+			{
+				session.pohOwner = owner;
+				logAdv("Adventure Log of " + owner + " is open");
+			}
+		}
+
+		if (!session.scrollLoaded)
+		{
+			return;
+		}
+		session.scrollLoaded = false;
+
+		String nickname = session.currentNickname;
+		if (nickname == null)
+		{
+			logAdv("scroll ignored: the player name is not cached yet");
+			return;
+		}
+
+		if (session.pohOwner == null || !normalizeNickname(nickname).equals(normalizeNickname(session.pohOwner)))
+		{
+			logAdv("scroll ignored: it is not from your own Adventure Log (owner: " + session.pohOwner + ")");
+			return;
+		}
+
+		List<String> lines = readScrollLines();
+		if (lines == null)
+		{
+			logAdv("scroll ignored: its text widget was not found");
+			return;
+		}
+		logAdv("scroll lines:\n" + String.join("\n", lines));
+
+		AdventureLogParser.Result result = AdventureLogParser.parse(lines);
+		if (!result.skipped.isEmpty())
+		{
+			logAdv("lines that were not recognised as a time: " + result.skipped);
+		}
+		if (result.records.isEmpty())
+		{
+			logAdv("nothing to save: no \"Fastest ...\" lines on this scroll");
+			return;
+		}
+
+		List<PbRecord> records = result.records;
+		Set<String> bosses = result.bosses;
+		PbStore store = session.pbStore;
+		logAdv("saving " + records.size() + " records: " + records);
+
+		try
+		{
+			session.ioExecutor.execute(() ->
+			{
+				try
+				{
+					store.replaceBosses(nickname, bosses, records);
+					log.info(
+						"PB Exporter: saved {} personal bests of {} to pbs.json",
+						records.size(),
+						nickname
+					);
+				}
+				catch (IOException | RuntimeException e)
+				{
+					log.warn("PB Exporter: could not write pbs.json", e);
+				}
+			});
+		}
+		catch (RejectedExecutionException e)
+		{
+			log.debug("PB Exporter: plugin is shutting down, Adventure Log was not saved");
+		}
+	}
+
+	private List<String> readScrollLines()
+	{
+		Widget parent = client.getWidget(InterfaceID.Journalscroll.TEXTLAYER);
+		if (parent == null)
+		{
+			return null;
+		}
+
+		Widget[] children = parent.getStaticChildren();
+		if (children == null)
+		{
+			return null;
+		}
+
+		List<String> lines = new ArrayList<>(children.length);
+		for (Widget child : children)
+		{
+			String text = child == null ? null : child.getText();
+			lines.add(text == null
+				? ""
+				: Text.removeTags(text).replace('\u00a0', ' ').trim());
+		}
+		return lines;
+	}
+
+
+	private String readAdventureLogOwner()
+	{
+		String owner = readAdventureLogOwner(InterfaceID.MenuNew.TITLE);
+		return owner != null ? owner : readAdventureLogOwner(InterfaceID.Menu.LJ_LAYER2);
+	}
+
+	private String readAdventureLogOwner(int componentId)
+	{
+		Widget container = client.getWidget(componentId);
+		if (container == null)
+		{
+			return null;
+		}
+
+		String owner = matchAdventureLogOwner(container.getText());
+		if (owner != null)
+		{
+			return owner;
+		}
+
+		Widget[] children = container.getChildren();
+		if (children == null)
+		{
+			return null;
+		}
+		for (Widget child : children)
+		{
+			if (child == null)
+			{
+				continue;
+			}
+			owner = matchAdventureLogOwner(child.getText());
+			if (owner != null)
+			{
+				return owner;
+			}
+		}
+		return null;
+	}
+
+	private static String matchAdventureLogOwner(String text)
+	{
+		if (text == null)
+		{
+			return null;
+		}
+
+		Matcher matcher = ADVENTURE_LOG_TITLE_PATTERN.matcher(Text.removeTags(text));
+		return matcher.find() ? matcher.group(1).trim() : null;
+	}
+
+	private void logAdv(String message)
+	{
+		if (ADV_LOG_DIAGNOSTICS)
+		{
+			log.info("PB Exporter: {}", message);
+		}
+		else
+		{
+			log.debug("PB Exporter: {}", message);
 		}
 	}
 
@@ -616,7 +678,7 @@ public class PbExporterPlugin extends Plugin
 			return;
 		}
 
-		JsonObject payload = buildPayload(session.currentRsProfile);
+		JsonObject payload = buildPayload(session, session.currentNickname, session.currentRsProfile);
 		String json = session.exportGson.toJson(payload);
 		String nickname = session.currentNickname;
 		int pbCount = payload.getAsJsonArray("personal_bests").size();
@@ -717,7 +779,7 @@ public class PbExporterPlugin extends Plugin
 			return;
 		}
 
-		JsonObject payload = buildPayload(rsProfile);
+		JsonObject payload = buildPayload(session, nickname, rsProfile);
 		if (payload.getAsJsonArray("personal_bests").size() == 0)
 		{
 			log.debug("PB Exporter: no selected personal bests to upload for {}", nickname);
@@ -856,9 +918,6 @@ public class PbExporterPlugin extends Plugin
 		}
 	}
 
-	/*
-	 * COOLDOWN
-	 */
 	private long getLastUploadTime(String nickname)
 	{
 		String value = configManager.getConfiguration(
@@ -909,6 +968,8 @@ public class PbExporterPlugin extends Plugin
 	{
 		private final Gson exportGson;
 		private final OkHttpClient uploadClient;
+		private final PbStore pbStore;
+		private final ExecutorService ioExecutor;
 
 		private final Map<String, Call> uploads = new ConcurrentHashMap<>();
 
@@ -918,14 +979,34 @@ public class PbExporterPlugin extends Plugin
 		private String currentNickname;
 		private String currentRsProfile;
 
-		private Session(Gson exportGson, OkHttpClient uploadClient)
+		// Adventure Log state
+		private boolean advLogLoaded;
+		private boolean scrollLoaded;
+		private String pohOwner;
+
+		// Fractured Archive Alliance Log state
+		private int tfaTicks;
+		private String tfaSeen;
+
+		private Session(
+			Gson exportGson,
+			OkHttpClient uploadClient,
+			PbStore pbStore,
+			ExecutorService ioExecutor)
 		{
 			this.exportGson = exportGson;
 			this.uploadClient = uploadClient;
+			this.pbStore = pbStore;
+			this.ioExecutor = ioExecutor;
 		}
 	}
 
-	private JsonObject buildPayload(String rsProfile)
+	private static boolean isLogSourced(String boss)
+	{
+		return AdventureLogParser.isRaid(boss) || AdventureLogParser.TFA_BOSS.equals(boss);
+	}
+
+	private JsonObject buildPayload(Session session, String nickname, String rsProfile)
 	{
 		List<String> pbKeys =
 			configManager.getRSProfileConfigurationKeys(
@@ -960,6 +1041,11 @@ public class PbExporterPlugin extends Plugin
 					.trim()
 					.toLowerCase(Locale.ROOT);
 
+			if (isLogSourced(boss))
+			{
+				continue;
+			}
+
 			String scale =
 				parsed.scale == null
 					? ""
@@ -973,6 +1059,30 @@ public class PbExporterPlugin extends Plugin
 			);
 		}
 
+
+		try
+		{
+			for (PbRecord record : session.pbStore.read(nickname))
+			{
+				if (record == null
+					|| record.boss == null
+					|| !isLogSourced(record.boss)
+					|| !Double.isFinite(record.time)
+					|| record.time <= 0)
+				{
+					continue;
+				}
+
+				foundPbs.put(
+					record.boss + "\n" + (record.scale == null ? "" : record.scale),
+					record.time
+				);
+			}
+		}
+		catch (IOException | RuntimeException e)
+		{
+			log.warn("PB Exporter: could not read pbs.json, raids are not included", e);
+		}
 
 		JsonArray personalBests =
 			new JsonArray();
