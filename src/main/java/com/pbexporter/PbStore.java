@@ -3,42 +3,34 @@ package com.pbexporter;
 import com.google.gson.Gson;
 import com.google.gson.JsonParseException;
 import com.google.gson.annotations.SerializedName;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.Reader;
-import java.io.Writer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.client.RuneLite;
+import net.runelite.client.util.Filepath;
 
 @Slf4j
 final class PbStore
 {
 	private static final int VERSION = 1;
 
-	private final Path file;
+	private static final String FILE_NAME = "pbs.json";
+
+	private final Filepath dir;
 	private final Gson gson;
 	private final Object lock = new Object();
 
-	PbStore(Path file, Gson gson)
+	/** @param dir the plugin data directory, i.e. {@code Plugin#getPluginDirectory()} */
+	PbStore(Filepath dir, Gson gson)
 	{
-		this.file = file;
+		this.dir = dir;
 		this.gson = gson;
-	}
-
-	static Path defaultPath()
-	{
-		return RuneLite.RUNELITE_DIR.toPath()
-			.resolve("pb-exporter")
-			.resolve("pbs.json");
 	}
 
 	void replaceBosses(String nickname, Set<String> bosses, List<PbRecord> records) throws IOException
@@ -88,62 +80,44 @@ final class PbStore
 
 	private PbFile load() throws IOException
 	{
-		if (!Files.exists(file))
-		{
-			return new PbFile();
-		}
+		Filepath file = dir.joinSegment(FILE_NAME);
 
-		try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8))
+		try (BufferedReader reader = file.openBufferedReader())
 		{
 			PbFile data = gson.fromJson(reader, PbFile.class);
 			if (data != null && data.players != null)
 			{
 				return data;
 			}
-			log.warn("PB Exporter: {} has an unexpected structure", file);
+			log.warn("PB Exporter: {} has an unexpected structure", FILE_NAME);
+		}
+		catch (NoSuchFileException e)
+		{
+			return new PbFile();
 		}
 		catch (JsonParseException e)
 		{
-			log.warn("PB Exporter: {} is not valid JSON: {}", file, e.toString());
+			log.warn("PB Exporter: {} is not valid JSON: {}", FILE_NAME, e.toString());
 		}
 
-		backupBrokenFile();
+		// Only reached for broken content (a plain IOException is propagated
+		// and the write is skipped, so we never throw away good data because
+		// of e.g. a temporarily locked file). The data is rebuilt when the
+		// Adventure Log / Alliance Log is opened again.
 		return new PbFile();
-	}
-
-	private void backupBrokenFile()
-	{
-		try
-		{
-			Path backup = file.resolveSibling(file.getFileName() + ".broken");
-			Files.move(file, backup, StandardCopyOption.REPLACE_EXISTING);
-			log.warn("PB Exporter: the old file was moved to {}", backup);
-		}
-		catch (IOException e)
-		{
-			log.warn("PB Exporter: could not back up the broken file", e);
-		}
 	}
 
 	private void save(PbFile data) throws IOException
 	{
-		Files.createDirectories(file.getParent());
+		if (!dir.exists())
+		{
+			dir.createDirectories();
+		}
 
-		Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-		try (Writer writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8))
+		Filepath file = dir.joinSegment(FILE_NAME);
+		try (BufferedWriter writer = file.openBufferedWriter())
 		{
 			gson.toJson(data, writer);
-		}
-
-		try
-		{
-			Files.move(tmp, file,
-				StandardCopyOption.REPLACE_EXISTING,
-				StandardCopyOption.ATOMIC_MOVE);
-		}
-		catch (AtomicMoveNotSupportedException e)
-		{
-			Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
 		}
 	}
 

@@ -54,6 +54,8 @@ import okhttp3.Response;
 @Slf4j
 @PluginDescriptor(
 	name = "PB Exporter",
+	internalName = "pb-exporter",
+	legacyDataDirectory = "pb-exporter",
 	description = "Exports RuneLite Personal Bests to the clipboard or a remote server",
 	tags = {"pb", "personal best", "export"}
 )
@@ -158,7 +160,7 @@ public class PbExporterPlugin extends Plugin
 	}
 
 	@Override
-	protected void startUp()
+	protected void startUp() throws Exception
 	{
 		Gson exportGson = gson.newBuilder()
 			.setPrettyPrinting()
@@ -172,7 +174,7 @@ public class PbExporterPlugin extends Plugin
 			.callTimeout(30, TimeUnit.SECONDS)
 			.build();
 
-		PbStore pbStore = new PbStore(PbStore.defaultPath(), exportGson);
+		PbStore pbStore = new PbStore(getPluginDirectory(), exportGson);
 		ExecutorService ioExecutor = Executors.newSingleThreadExecutor(r ->
 		{
 			Thread thread = new Thread(r, "pb-exporter-io");
