@@ -62,6 +62,7 @@ import okhttp3.Response;
 public class PbExporterPlugin extends Plugin
 {
 	private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+	//private static final long UPLOAD_COOLDOWN_MS = TimeUnit.HOURS.toMillis(0);
 	private static final long UPLOAD_COOLDOWN_MS = TimeUnit.HOURS.toMillis(3);
 	private static final String LAST_UPLOAD_PREFIX = "lastUpload.";
 	private static final Pattern ADVENTURE_LOG_TITLE_PATTERN = Pattern.compile("The Exploits of (.+)");
@@ -76,28 +77,35 @@ public class PbExporterPlugin extends Plugin
 		Pattern.CASE_INSENSITIVE
 	);
 
+	// boss name (as in the RuneLite config / Adventure Log) -> scales to export; no scales = a boss without team size
 	private static final Map<String, List<String>> EXPORT_LIST = new LinkedHashMap<>();
 
 	static
 	{
+		// Fight Caves / Inferno / Colosseum
 		bosses("tztok-jad", "tzkal-zuk");
 		for (String n : new String[]{"first", "second", "third", "fourth", "fifth", "sixth"})
 		{
 			bosses("tzhaar-ket-rak's " + n + " challenge");
 		}
-		bosses("sol heredit", "phosani's nightmare", "gauntlet", "corrupted gauntlet", "yama",
-				"amoxliatl", "mad angel", "royal titans", "vorkath", "zulrah", "phantom muspah", "maggot king",
-				"duke sucellus", "leviathan", "vardorvis", "whisperer",
-				"duke sucellus (awakened)", "leviathan (awakened)", "vardorvis (awakened)", "whisperer (awakened)",
-				"demonic brutus",
-				"shellbane gryphon", "grotesque guardians", "araxxor", "alchemical hydra",
-				"hespori", "mimic", "galvek", "fragment of seren");
+		bosses("sol heredit", "phosani's nightmare", "gauntlet", "corrupted gauntlet");
 
-		raid("theatre of blood", "hard mode", "solo", "2 players", "3 players", "4 players", "5 players");
+		// Solo bosses
+		bosses("yama", "amoxliatl", "mad angel", "royal titans", "vorkath", "zulrah", "phantom muspah",
+			"maggot king");
+		bosses("duke sucellus", "duke sucellus (awakened)", "leviathan", "leviathan (awakened)",
+			"vardorvis", "vardorvis (awakened)", "whisperer", "whisperer (awakened)");
+		bosses("demonic brutus", "shellbane gryphon", "grotesque guardians", "araxxor", "alchemical hydra",
+			"hespori", "mimic", "galvek", "fragment of seren");
+
+		// Team content: boss, then the scales
+		put("theatre of blood", scales(false, 2, 5));
+		put("theatre of blood hard mode", scales(false, 3, 5));
 		raid("chambers of xeric", "challenge mode", "solo", "3 players", "5 players");
 		raid("tombs of amascut", "expert mode", "solo", "2 players", "3 players", "4 players", "8 players");
 		put("nightmare", "solo", "5 players");
 		put("the fractured archive", scales(true, 2, 8));
+		bosses("doom of mokhaiotl");
 	}
 
 	private static void bosses(String... names)
@@ -113,6 +121,7 @@ public class PbExporterPlugin extends Plugin
 		EXPORT_LIST.put(boss, Arrays.asList(scales));
 	}
 
+	/** Normal and hard variant with the same scales. */
 	private static void raid(String boss, String hardSuffix, String... scales)
 	{
 		put(boss, scales);
@@ -312,6 +321,7 @@ public class PbExporterPlugin extends Plugin
 			cachePlayer(session);
 			processAdventureLog(session);
 			processAllianceLog(session);
+			processDoomBoard(session);
 		}
 	}
 
@@ -328,6 +338,13 @@ public class PbExporterPlugin extends Plugin
 		String nickname = session.currentNickname;
 		if (nickname == null)
 		{
+			return;
+		}
+
+		if (TfaBoard.isRaidSummary(client))
+		{
+			session.tfaTicks = 0;
+			log.info("PB Exporter: end-of-raid board, not the Alliance Log - skipped");
 			return;
 		}
 
@@ -366,15 +383,12 @@ public class PbExporterPlugin extends Plugin
 			{
 				try
 				{
-					store.replaceBosses(
-						nickname,
-						Collections.singleton(AdventureLogParser.TFA_BOSS),
-						records
-					);
+					List<PbRecord> changed = store.mergeBest(nickname, records);
 					log.info(
-						"PB Exporter: saved {} Fractured Archive times of {} to pbs.json",
-						records.size(),
-						nickname
+						"PB Exporter: Fractured Archive times of {}: {} new or improved {}",
+						nickname,
+						changed.size(),
+						changed
 					);
 				}
 				catch (IOException | RuntimeException e)
@@ -386,6 +400,93 @@ public class PbExporterPlugin extends Plugin
 		catch (RejectedExecutionException e)
 		{
 			log.debug("PB Exporter: plugin is shutting down, Alliance Log was not saved");
+		}
+	}
+
+	private void processDoomBoard(Session session)
+	{
+		assert client.isClientThread();
+
+		if (session.doomTicks <= 0)
+		{
+			return;
+		}
+		session.doomTicks--;
+
+		String nickname = session.currentNickname;
+		if (nickname == null)
+		{
+			return;
+		}
+
+		List<String> texts = DoomBoard.readTexts(client);
+		if (texts == null)
+		{
+			return;
+		}
+
+		Double seconds = AdventureLogParser.parseDoomBoard(texts);
+		Integer deepestDelve = AdventureLogParser.parseDoomDeepestDelve(texts);
+		if (seconds == null && deepestDelve == null)
+		{
+			return;
+		}
+
+		// the board is filled in by scripts: save once the values are the same on two ticks
+		String fingerprint = nickname + "|" + seconds + "|" + deepestDelve;
+		if (!fingerprint.equals(session.doomSeen))
+		{
+			session.doomSeen = fingerprint;
+			return;
+		}
+		session.doomTicks = 0;
+
+		PbStore store = session.pbStore;
+
+		try
+		{
+			session.ioExecutor.execute(() ->
+			{
+				try
+				{
+					if (seconds != null)
+					{
+						List<PbRecord> changed = store.mergeBest(
+							nickname,
+							Collections.singletonList(new PbRecord(AdventureLogParser.DOOM_BOSS, null, seconds))
+						);
+						log.info(
+							"PB Exporter: Doom of Mokhaiotl time of {}: {} ({})",
+							nickname,
+							seconds,
+							changed.isEmpty() ? "not better than the stored one" : "saved"
+						);
+					}
+
+					if (deepestDelve != null)
+					{
+						boolean saved = store.mergeMaxStat(
+							nickname,
+							AdventureLogParser.DOOM_DEEPEST_DELVE_STAT,
+							deepestDelve
+						);
+						log.info(
+							"PB Exporter: Doom of Mokhaiotl deepest delve of {}: {} ({})",
+							nickname,
+							deepestDelve,
+							saved ? "saved" : "not deeper than the stored one"
+						);
+					}
+				}
+				catch (IOException | RuntimeException e)
+				{
+					log.warn("PB Exporter: could not write pbs.json", e);
+				}
+			});
+		}
+		catch (RejectedExecutionException e)
+		{
+			log.debug("PB Exporter: plugin is shutting down, Doom board was not saved");
 		}
 	}
 
@@ -410,6 +511,10 @@ public class PbExporterPlugin extends Plugin
 			case TfaBoard.GROUP:
 				session.tfaTicks = TFA_POLL_TICKS;
 				session.tfaSeen = null;
+				break;
+			case DoomBoard.GROUP:
+				session.doomTicks = TFA_POLL_TICKS;
+				session.doomSeen = null;
 				break;
 			default:
 				break;
@@ -989,6 +1094,8 @@ public class PbExporterPlugin extends Plugin
 		// Fractured Archive Alliance Log state
 		private int tfaTicks;
 		private String tfaSeen;
+		private int doomTicks;
+		private String doomSeen;
 
 		private Session(
 			Gson exportGson,
@@ -1005,7 +1112,9 @@ public class PbExporterPlugin extends Plugin
 
 	private static boolean isLogSourced(String boss)
 	{
-		return AdventureLogParser.isRaid(boss) || AdventureLogParser.TFA_BOSS.equals(boss);
+		return AdventureLogParser.isRaid(boss)
+			|| AdventureLogParser.TFA_BOSS.equals(boss)
+			|| AdventureLogParser.DOOM_BOSS.equals(boss);
 	}
 
 	private JsonObject buildPayload(Session session, String nickname, String rsProfile)
@@ -1084,6 +1193,24 @@ public class PbExporterPlugin extends Plugin
 		catch (IOException | RuntimeException e)
 		{
 			log.warn("PB Exporter: could not read pbs.json, raids are not included", e);
+		}
+
+		JsonObject stats =
+			new JsonObject();
+
+		try
+		{
+			for (Map.Entry<String, Integer> stat : session.pbStore.readStats(nickname).entrySet())
+			{
+				if (stat.getKey() != null && stat.getValue() != null && stat.getValue() > 0)
+				{
+					stats.addProperty(stat.getKey(), stat.getValue());
+				}
+			}
+		}
+		catch (IOException | RuntimeException e)
+		{
+			log.warn("PB Exporter: could not read stats from pbs.json", e);
 		}
 
 		JsonArray personalBests =
@@ -1175,6 +1302,11 @@ public class PbExporterPlugin extends Plugin
 		root.add(
 			"personal_bests",
 			personalBests
+		);
+
+		root.add(
+			"stats",
+			stats
 		);
 
 		return root;

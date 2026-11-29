@@ -15,6 +15,9 @@ final class TfaBoard
 	/** Component with the table texts as dynamic children. */
 	private static final int COMPONENT = 34;
 
+	/** Name under "The MVP is...": "-" on the Alliance Log in the lobby, a player name after a raid. */
+	private static final int MVP_NAME = 37;
+
 	private TfaBoard()
 	{
 	}
@@ -40,5 +43,20 @@ final class TfaBoard
 			texts.add(text == null ? "" : Text.removeTags(text).replace('\u00a0', ' ').trim());
 		}
 		return texts;
+	}
+
+	/**
+	 * True for the end-of-raid board in the loot room: it uses the same interface,
+	 * but shows the run that was just finished, not the personal bests.
+	 */
+	static boolean isRaidSummary(Client client)
+	{
+		Widget mvp = client.getWidget(GROUP, MVP_NAME);
+		if (mvp == null || mvp.isHidden() || mvp.getText() == null)
+		{
+			return false;
+		}
+		String name = Text.removeTags(mvp.getText()).replace('\u00a0', ' ').trim();
+		return !name.isEmpty() && !name.equals("-");
 	}
 }

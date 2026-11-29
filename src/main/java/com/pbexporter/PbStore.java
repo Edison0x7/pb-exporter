@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.client.util.Filepath;
@@ -52,12 +53,107 @@ final class PbStore
 
 			player.personalBests.removeIf(r -> r == null || bosses.contains(r.boss));
 			player.personalBests.addAll(records);
-			player.personalBests.sort((a, b) ->
-				String.valueOf(a.boss).compareTo(String.valueOf(b.boss)));
+			player.personalBests.sort(PbStore::compare);
 			player.updatedAt = System.currentTimeMillis();
 
 			save(data);
 		}
+	}
+
+	/**
+	 * Adds records without removing anything: a scale is only overwritten when
+	 * the new time is better (lower) than the stored one. Used for boards that
+	 * may show a single run (e.g. the TFA end-of-raid screen) instead of the PBs.
+	 *
+	 * @return the records that were actually added or improved
+	 */
+	List<PbRecord> mergeBest(String nickname, List<PbRecord> records) throws IOException
+	{
+		synchronized (lock)
+		{
+			PbFile data = load();
+
+			PlayerPbs player = data.players.get(nickname);
+			if (player == null)
+			{
+				player = new PlayerPbs();
+				data.players.put(nickname, player);
+			}
+			if (player.personalBests == null)
+			{
+				player.personalBests = new ArrayList<>();
+			}
+			player.personalBests.removeIf(r -> r == null);
+
+			List<PbRecord> changed = new ArrayList<>();
+			for (PbRecord record : records)
+			{
+				PbRecord stored = null;
+				for (PbRecord r : player.personalBests)
+				{
+					if (Objects.equals(r.boss, record.boss) && Objects.equals(r.scale, record.scale))
+					{
+						stored = r;
+						break;
+					}
+				}
+
+				if (stored != null && stored.time > 0 && stored.time <= record.time)
+				{
+					continue;
+				}
+
+				if (stored != null)
+				{
+					player.personalBests.remove(stored);
+				}
+				player.personalBests.add(record);
+				changed.add(record);
+			}
+
+			if (changed.isEmpty())
+			{
+				return changed;
+			}
+
+			player.personalBests.sort(PbStore::compare);
+			player.updatedAt = System.currentTimeMillis();
+			save(data);
+			return changed;
+		}
+	}
+
+	/** Boss name, then scale: no scale, solo, 2 players, 3 players, ..., anything else. */
+	private static int compare(PbRecord a, PbRecord b)
+	{
+		int byBoss = String.valueOf(a.boss).compareTo(String.valueOf(b.boss));
+		if (byBoss != 0)
+		{
+			return byBoss;
+		}
+		return Integer.compare(scaleOrder(a.scale), scaleOrder(b.scale));
+	}
+
+	private static int scaleOrder(String scale)
+	{
+		if (scale == null)
+		{
+			return -1;
+		}
+		if (scale.equals("solo"))
+		{
+			return 0;
+		}
+		int end = 0;
+		while (end < scale.length() && Character.isDigit(scale.charAt(end)))
+		{
+			end++;
+		}
+		if (end == 0 || end > 6)
+		{
+			return Integer.MAX_VALUE;
+		}
+		return Integer.parseInt(scale.substring(0, end));
 	}
 
 	List<PbRecord> read(String nickname) throws IOException
@@ -75,6 +171,61 @@ final class PbStore
 				}
 			}
 			return new ArrayList<>();
+		}
+	}
+
+	/**
+	 * Stores a numeric record (higher is better) unless the stored one is already
+	 * higher or equal.
+	 *
+	 * @return true if the value was stored
+	 */
+	boolean mergeMaxStat(String nickname, String key, int value) throws IOException
+	{
+		synchronized (lock)
+		{
+			PbFile data = load();
+
+			PlayerPbs player = data.players.get(nickname);
+			if (player == null)
+			{
+				player = new PlayerPbs();
+				data.players.put(nickname, player);
+			}
+			if (player.stats == null)
+			{
+				player.stats = new LinkedHashMap<>();
+			}
+
+			Integer stored = player.stats.get(key);
+			if (stored != null && stored >= value)
+			{
+				return false;
+			}
+
+			player.stats.put(key, value);
+			player.updatedAt = System.currentTimeMillis();
+			save(data);
+			return true;
+		}
+	}
+
+	/** Stats of the given player (name compared ignoring case), empty if there are none. */
+	Map<String, Integer> readStats(String nickname) throws IOException
+	{
+		synchronized (lock)
+		{
+			PbFile data = load();
+			for (Map.Entry<String, PlayerPbs> entry : data.players.entrySet())
+			{
+				PlayerPbs player = entry.getValue();
+				if (entry.getKey().equalsIgnoreCase(nickname)
+					&& player != null && player.stats != null)
+				{
+					return new LinkedHashMap<>(player.stats);
+				}
+			}
+			return new LinkedHashMap<>();
 		}
 	}
 
@@ -134,5 +285,8 @@ final class PbStore
 
 		@SerializedName("personal_bests")
 		List<PbRecord> personalBests = new ArrayList<>();
+
+		/** Records that are not times, e.g. "doom_deepest_delve": 24. Higher is better. */
+		Map<String, Integer> stats = new LinkedHashMap<>();
 	}
 }

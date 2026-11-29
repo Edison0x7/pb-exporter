@@ -30,7 +30,16 @@ final class AdventureLogParser
 	};
 
 	static final String TFA_BOSS = "the fractured archive";
-	
+
+	static final String DOOM_BOSS = "doom of mokhaiotl";
+
+	private static final Pattern DOOM_BEST_TIME = Pattern.compile("^Personal Best Time\\b.*", Pattern.CASE_INSENSITIVE);
+
+	private static final Pattern DOOM_DEEPEST_DELVE = Pattern.compile("^Personal Deepest Delve$", Pattern.CASE_INSENSITIVE);
+
+	/** Key of the deepest delve in the "stats" part of pbs.json and of the payload. */
+	static final String DOOM_DEEPEST_DELVE_STAT = "doom_deepest_delve";
+
 	private static final Pattern TFA_ROW = Pattern.compile("^\\d+ Players?$", Pattern.CASE_INSENSITIVE);
 
 	private static final class Pending
@@ -176,6 +185,45 @@ final class AdventureLogParser
 			}
 		}
 		return records;
+	}
+
+	/**
+	 * Personal best time of the Doom of Mokhaiotl board ("Personal Best Time (1 - 8)"
+	 * followed by its value). Null while the board is not filled in yet.
+	 */
+	static Double parseDoomBoard(List<String> texts)
+	{
+		for (int i = 0; i + 1 < texts.size(); i++)
+		{
+			if (DOOM_BEST_TIME.matcher(texts.get(i)).matches())
+			{
+				Double seconds = parseSeconds(texts.get(i + 1));
+				return seconds != null && seconds > 0 ? seconds : null;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * "Personal Deepest Delve" of the Doom of Mokhaiotl board (a level, not a time).
+	 * Null while the board is not filled in yet or the player has no delves.
+	 */
+	static Integer parseDoomDeepestDelve(List<String> texts)
+	{
+		for (int i = 0; i + 1 < texts.size(); i++)
+		{
+			if (DOOM_DEEPEST_DELVE.matcher(texts.get(i)).matches())
+			{
+				String value = texts.get(i + 1).replace(",", "").trim();
+				if (!value.matches("\\d{1,6}"))
+				{
+					return null;
+				}
+				int level = Integer.parseInt(value);
+				return level > 0 ? level : null;
+			}
+		}
+		return null;
 	}
 
 	static String normalizeBoss(String header)
